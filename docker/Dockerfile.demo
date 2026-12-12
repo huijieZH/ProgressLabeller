@@ -1,0 +1,97 @@
+#### Headless GPU demo image for ProgressLabeller (IROS 2022).
+####
+#### The upstream docker/Dockerfile is kept untouched (it is broken today: see
+#### docker/REPLICATION_LOG.md). This image reproduces its intent with
+#### pinned, still-available versions:
+####   - CUDA 11.8 devel on Ubuntu 20.04 (pycuda compiles the KinectFusion kernels with nvcc at
+####     runtime; CUDA 10.1 from the upstream image cannot target the RTX 30xx sm_86 GPUs)
+####   - Blender 2.92.0 (official tarball) and its bundled Python 3.7.7, into which the add-on
+####     dependencies are installed (as in the README / upstream Dockerfile)
+####   - pyrender offscreen rendering through EGL on the NVIDIA driver
+####
+#### Build (from the repository root):
+####   docker build --progress=plain -f docker/Dockerfile.demo -t osrr/huijiezh__progresslabeller:demo .
+####
+#### Run the demo. It needs the ProgressLabeller demo dataset (a 2.96 GB zip on Dropbox), but
+#### docker/demo/fetch_demo_subset.py reads only the needed members with HTTP range requests
+#### (models, recon/, first 150 rgb/depth pairs: ~290 MB, ~6 min) and caches them in /data:
+####   docker run --rm --name osrr_progresslabeller --gpus all -e NVIDIA_DRIVER_CAPABILITIES=all \
+####     -v /path/to/cache:/data osrr/huijiezh__progresslabeller:demo
+#### The demo (docker/demo/run_demo.sh):
+####   1. registers the ProgressLabeller add-on in Blender 2.92 (UI mode on Xvfb, quits by itself),
+####      creates the workspace, loads the 9 labelled models, cameras and point cloud;
+####   2. KinectFusion (pycuda, GPU) reconstruction of a frame subset -> campose.txt + fused.ply,
+####      compared with the dataset's reference camera trajectory;
+####   3. offline label generation (offline/main.py) from the dataset's labelled object poses
+####      (label_pose.yaml): BOP format masks / scene_gt.json, rendered with pyrender on EGL;
+####   and prints "[demo] RESULT: PASS|FAIL".
+#### Options: -e DEMO_FRAMES=N (KinectFusion frames, default 150), -e DEMO_RENDER_FRAMES=N
+#### (frames exported, default 50), -e DEMO_FORMAT=BOP|YCBV|ProgressLabeller,
+#### -e DEMO_ZIP=/path/in/container/progresslabellerdemo.zip (use a local copy of the full zip).
+####
+#### Interactive Blender GUI (host X server):
+####   xhost +local:root
+####   docker run --rm -it --name osrr_progresslabeller_gui --gpus all -e NVIDIA_DRIVER_CAPABILITIES=all \
+####     -e DISPLAY -v /tmp/.X11-unix:/tmp/.X11-unix -v /path/to/cache:/data \
+####     osrr/huijiezh__progresslabeller:demo blender --python /ProgressLabeller/__init__.py
+
+FROM nvidia/cuda:11.8.0-devel-ubuntu20.04
+
+ENV DEBIAN_FRONTEND=noninteractive LC_ALL=C.UTF-8 LANG=C.UTF-8
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        wget ca-certificates xz-utils unzip git build-essential \
+        libxrender1 libxi6 libxxf86vm1 libxfixes3 libxkbcommon0 libsm6 libice6 libx11-6 \
+        libgl1 libopengl0 libglu1-mesa libegl1 libgles2 libglvnd0 libgomp1 libfontconfig1 \
+        libboost-python-dev libboost-thread-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# Blender 2.92.0 (bundled Python 3.7.7)
+ENV BLENDER_DIR=/opt/blender
+RUN mkdir -p ${BLENDER_DIR} && \
+    wget -q https://download.blender.org/release/Blender2.92/blender-2.92.0-linux64.tar.xz -O /tmp/b.tar.xz && \
+    tar -xf /tmp/b.tar.xz --strip-components=1 -C ${BLENDER_DIR} && rm /tmp/b.tar.xz
+ENV PATH=${BLENDER_DIR}:${PATH} \
+    BLENDERPY=${BLENDER_DIR}/2.92/python/bin/python3.7m \
+    PROGRESSLABELLER_BLENDER_PATH=${BLENDER_DIR} \
+    PROGRESSLABELLER_PATH=/ProgressLabeller
+
+# Blender's Python ships without headers (needed to build pycuda): copy them from the
+# matching CPython source; then get pip and a pip release that still supports Python 3.7.
+RUN wget -q https://www.python.org/ftp/python/3.7.7/Python-3.7.7.tgz -O /tmp/py.tgz && \
+    tar -xzf /tmp/py.tgz -C /tmp && \
+    mkdir -p ${BLENDER_DIR}/2.92/python/include/python3.7m && \
+    cp -r /tmp/Python-3.7.7/Include/* ${BLENDER_DIR}/2.92/python/include/python3.7m/ && \
+    rm -rf /tmp/py.tgz /tmp/Python-3.7.7 && \
+    rm -rf ${BLENDER_DIR}/2.92/python/lib/python3.7/site-packages/numpy && \
+    ${BLENDERPY} -m ensurepip && \
+    ${BLENDERPY} -m pip install --no-cache-dir "pip==23.3.2" "setuptools<68" wheel
+
+# Add-on dependencies (requirements.txt), pinned to the last releases supporting Python 3.7.
+RUN ${BLENDERPY} -m pip install --no-cache-dir \
+        "numpy==1.21.6" "scipy==1.7.3" "Pillow==9.5.0" "pyyaml==6.0.1" "tqdm==4.66.1" \
+        "open3d==0.17.0" "trimesh==3.23.5" "pyrender==0.1.45" "pyglet==1.5.27" \
+        "pyntcloud==0.3.1" "pandas==1.3.5" "numba==0.56.4" "scikit-image==0.18.3" \
+        "opencv-python-headless==4.8.1.78" "pybind11==2.11.1" "networkx==2.6.3" "imageio==2.31.2" && \
+    ${BLENDERPY} -m pip install --no-cache-dir --no-deps "PyOpenGL==3.1.7"
+# (pyrender 0.1.45 pins PyOpenGL 3.1.0, whose EGL platform support is broken; 3.1.7 works)
+ENV PATH=/usr/local/cuda/bin:${PATH} CUDA_ROOT=/usr/local/cuda
+RUN ${BLENDERPY} -m pip install --no-cache-dir "pycuda==2022.1"
+
+# EGL vendor file so libglvnd finds the NVIDIA EGL driver injected by the container runtime
+RUN mkdir -p /usr/share/glvnd/egl_vendor.d && \
+    printf '{"file_format_version":"1.0.0","ICD":{"library_path":"libEGL_nvidia.so.0"}}\n' \
+      > /usr/share/glvnd/egl_vendor.d/10_nvidia.json
+ENV PYOPENGL_PLATFORM=egl NVIDIA_DRIVER_CAPABILITIES=all \
+    SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+
+# Virtual X server for the Blender UI step (the add-on's point-cloud drawing needs the gpu
+# module, which Blender disables in -b background mode); Mesa llvmpipe provides GLX there.
+RUN apt-get update && apt-get install -y --no-install-recommends xvfb xauth libgl1-mesa-dri libglx-mesa0 \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY . /ProgressLabeller
+WORKDIR /ProgressLabeller
+RUN chmod +x docker/demo/*.sh
+
+CMD ["/ProgressLabeller/docker/demo/run_demo.sh"]
